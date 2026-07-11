@@ -5,6 +5,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -18,16 +19,36 @@ constexpr std::size_t MAX_LINE = 2048;
 constexpr std::size_t MAX_NICK_CHARS = 20;
 constexpr std::size_t MAX_MESSAGE = 1000;
 
+enum class Rarity { NONE, COMMON, RARE, LEGENDARY };
+
+const std::vector<std::string> COMMON_TITLES = {
+    "애지문에 도착한", "아침밥 거른", "충전기 까먹은", "계절 수업 듣는", "코파는",
+    "과제 제출 1분 남은", "와이파이 찾아다니는", "카페인으로 버티는", "강의실 잘못 들어간",
+    "교수님 눈 피하는", "깃 충돌 난", "세미콜론 빼먹은", "버스 놓친", "비밀번호 또 틀린",
+    "노트북 배터리 3퍼인", "점심 메뉴 못 고른", "종강만 하고 싶은", "에러 메시지 외면한",
+    "백업 안 한", "팀플 답장 기다리는"
+};
+const std::vector<std::string> RARE_TITLES = {
+    "컴네 과제 안한", "계절 수업 2개 듣는", "삼전 5에 사서 7에 판",
+    "걸어다니다가 입에 러그버그 들어간", "슝더슝 하자"
+};
+const std::vector<std::string> LEGENDARY_TITLES = {
+    "계절 수업 2전공 듣는", "하이닉스 16에 사서 30에 판"
+};
+
 /*
- * 소켓과 닉네임, 접속 시각을 한 객체에 보관하면 명령 처리 중 사용자를
- * 일관되게 찾을 수 있다. shared_ptr는 목록 복사 후 mutex를 놓아도 객체의
- * 수명을 보장하고, send_mutex는 같은 TCP 스트림에 여러 스레드의 줄이
- * 서로 섞이는 것을 막는다.
+ * 소켓, 닉네임, 접속 시각과 현재 칭호/희귀도를 한 객체에 보관하면 채팅을
+ * 만들 때 사용자의 장착 상태를 일관되게 복사할 수 있다. 칭호는 접속 동안만
+ * 유지하며 새 가챠 결과가 기존 필드를 교체한다. shared_ptr는 목록 복사 후
+ * mutex를 놓아도 객체 수명을 보장하고, send_mutex는 같은 TCP 스트림에
+ * 여러 스레드의 줄이 서로 섞이는 것을 막는다.
  */
 struct ClientInfo {
     explicit ClientInfo(int fd) : socket(fd), connected_at(std::time(nullptr)) {}
     int socket;
     std::string nickname;
+    std::string title;
+    Rarity title_rarity = Rarity::NONE;
     std::time_t connected_at;
     bool active = true;                 // clients_mutex 또는 send_mutex 아래 접근
     std::mutex send_mutex;
@@ -87,6 +108,48 @@ std::string time_text(std::time_t value, const char* format) {
 }
 
 std::string clock_text() { return time_text(std::time(nullptr), "%H:%M:%S"); }
+
+std::string rarity_text(Rarity rarity) {
+    if (rarity == Rarity::COMMON) return "평범";
+    if (rarity == Rarity::RARE) return "희귀";
+    if (rarity == Rarity::LEGENDARY) return "전설";
+    return "없음";
+}
+
+/*
+ * 각 클라이언트 작업 스레드가 독립 난수 생성기를 사용하므로 전역 엔진을
+ * 동시에 수정하는 data race가 없다. 1~100 중 85까지 평범, 98까지 희귀,
+ * 나머지 2개를 전설로 정한 뒤 해당 목록에서는 균등하게 하나를 뽑는다.
+ */
+void perform_gacha(const std::shared_ptr<ClientInfo>& client) {
+    thread_local std::mt19937 generator(std::random_device{}());
+    std::uniform_int_distribution<int> rarity_roll(1, 100);
+    const int roll = rarity_roll(generator);
+    Rarity rarity = Rarity::COMMON;
+    const std::vector<std::string>* titles = &COMMON_TITLES;
+    if (roll > 98) {
+        rarity = Rarity::LEGENDARY;
+        titles = &LEGENDARY_TITLES;
+    } else if (roll > 85) {
+        rarity = Rarity::RARE;
+        titles = &RARE_TITLES;
+    }
+    std::uniform_int_distribution<std::size_t> title_roll(0, titles->size() - 1);
+    const std::string title = (*titles)[title_roll(generator)];
+    std::string nickname;
+    {
+        // 새 결과를 두 필드에 함께 기록하여 이전 장착 칭호를 락을 이용해서 atomic하게 교체한다.
+        std::lock_guard<std::mutex> lock(clients_mutex);
+        client->title_rarity = rarity;
+        client->title = title;
+        nickname = client->nickname;
+    }
+    const std::string rarity_name = rarity_text(rarity);
+    send_line(client, "GACHA_RESULT\t" + rarity_name + "\t" + title);
+    // 흔한 결과는 개인에게만 알리고, 희귀/전설만 전체 성취 알림으로 강조한다.
+    if (rarity == Rarity::RARE || rarity == Rarity::LEGENDARY)
+        broadcast("GACHA_NOTICE\t" + rarity_name + "\t" + nickname + "\t" + title);
+}
 
 /* 닉네임 검사와 등록을 하나의 임계 구역에서 수행해 동시 중복 등록을 막는다. */
 std::string register_nickname(const std::shared_ptr<ClientInfo>& client,
@@ -166,18 +229,28 @@ void process_line(const std::shared_ptr<ClientInfo>& client, const std::string& 
         const std::string message = trim(line.substr(4));
         if (message.empty()) return;
         if (message.size() > MAX_MESSAGE) { send_line(client, "ERROR 메시지는 1000바이트 이하여야 합니다."); return; }
-        broadcast("CHAT " + clock_text() + " " + client->nickname + " " + message);
+        std::string nickname, title;
+        Rarity rarity;
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex);
+            nickname = client->nickname;
+            title = client->title;
+            rarity = client->title_rarity;
+        }
+        // 공백을 포함하는 칭호를 안전하게 구분하기 위해 CHAT의 여섯 필드는 탭으로 나눈다.
+        broadcast("CHAT\t" + clock_text() + "\t" + rarity_text(rarity) + "\t" +
+                  title + "\t" + nickname + "\t" + message);
     } else if (line.rfind("WHISPER ", 0) == 0) whisper(client, line.substr(8));
     else if (line == "USERS") send_users(client);
     else if (line == "TIME") send_connection_time(client);
+    else if (line == "GACHA") perform_gacha(client);
     else if (line == "QUIT") should_quit = true;
     else send_line(client, "ERROR 알 수 없는 요청입니다.");
 }
 
 /*
- * 클라이언트별 pthread 진입점. TCP에는 메시지 경계가 없으므로 연결마다
- * 누적 버퍼를 두고 '\n'이 완성된 줄만 처리한다. 정상 QUIT, EOF, read 오류는
- * 모두 같은 정리 경로를 사용하여 다른 클라이언트 스레드에 영향을 주지 않는다.
+ * 클라이언트별 pthread 진입점. TCP에는 메시지 경계가 없으므로 연결마다 누적 버퍼를 두고 '\n'이 완성된 줄만 처리한다. 
+ *정상 QUIT, EOF, read 오류는 모두 같은 정리 경로를 사용하여 다른 클라이언트 스레드에 영향을 주지 않는다.
  */
 void* handle_client(void* arg) {
     std::unique_ptr<std::shared_ptr<ClientInfo>> holder(

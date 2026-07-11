@@ -1,11 +1,13 @@
 #include <arpa/inet.h>
 #include <atomic>
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <iostream>
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <vector>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -14,6 +16,9 @@ namespace {
 constexpr std::size_t MAX_MESSAGE = 1000;
 std::atomic<bool> running{true};
 std::mutex output_mutex;
+constexpr const char* COLOR_RESET = "\033[0m";
+constexpr const char* COLOR_BLUE = "\033[34m";
+constexpr const char* COLOR_RED = "\033[31m";
 
 struct ReceiverArgs {
     int fd;
@@ -38,13 +43,65 @@ std::string trim(const std::string& s) {
     return s.substr(first, s.find_last_not_of(" \t\r") - first + 1);
 }
 
+std::vector<std::string> split_tabs(const std::string& line) {
+    std::vector<std::string> fields;
+    std::size_t start = 0;
+    while (true) {
+        const auto pos = line.find('\t', start);
+        if (pos == std::string::npos) { fields.push_back(line.substr(start)); break; }
+        fields.push_back(line.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return fields;
+}
+
+const char* rarity_color(const std::string& rarity) {
+    if (rarity == "희귀") return COLOR_BLUE;
+    if (rarity == "전설") return COLOR_RED;
+    return "";
+}
+
+/*
+ * 서버는 ANSI 코드를 보내지 않고 희귀도와 칭호 데이터만 보낸다. 따라서
+ * 터미널 표현은 클라이언트가 담당하며, 색상 뒤에는 항상 RESET을 출력해
+ * 닉네임이나 다음 메시지까지 색이 번지는 것을 방지한다.
+ */
 void print_protocol_line(const std::string& line) {
     std::lock_guard<std::mutex> lock(output_mutex);
     if (line.rfind("SYSTEM ", 0) == 0) std::cout << "[알림] " << line.substr(7) << '\n';
-    else if (line.rfind("CHAT ", 0) == 0) {
-        const auto p1 = line.find(' ', 5), p2 = p1 == std::string::npos ? p1 : line.find(' ', p1 + 1);
-        if (p2 != std::string::npos) std::cout << '[' << line.substr(5, p1 - 5) << "] "
-            << line.substr(p1 + 1, p2 - p1 - 1) << ": " << line.substr(p2 + 1) << '\n';
+    else if (line.rfind("CHAT\t", 0) == 0) {
+        const auto fields = split_tabs(line);
+        if (fields.size() == 6) {
+            std::cout << '[' << fields[1] << "] ";
+            if (!fields[3].empty()) {
+                const char* color = rarity_color(fields[2]);
+                if (*color) std::cout << color;
+                std::cout << '[' << fields[3] << ']';
+                if (*color) std::cout << COLOR_RESET;
+                std::cout << ' ';
+            }
+            std::cout << fields[4] << ": " << fields[5] << '\n';
+        } else std::cout << "[오류] 잘못된 CHAT 응답을 무시했습니다.\n";
+    } else if (line.rfind("GACHA_RESULT\t", 0) == 0) {
+        const auto fields = split_tabs(line);
+        if (fields.size() == 3) {
+            const char* color = rarity_color(fields[1]);
+            std::cout << "[가챠 결과] ";
+            if (*color) std::cout << color;
+            std::cout << '[' << fields[1] << "] [" << fields[2] << ']';
+            if (*color) std::cout << COLOR_RESET;
+            std::cout << '\n';
+        } else std::cout << "[오류] 잘못된 GACHA_RESULT 응답을 무시했습니다.\n";
+    } else if (line.rfind("GACHA_NOTICE\t", 0) == 0) {
+        const auto fields = split_tabs(line);
+        if (fields.size() == 4) {
+            const char* color = rarity_color(fields[1]);
+            if (*color) std::cout << color;
+            std::cout << fields[2] << "님이 [" << fields[1] << "] [" << fields[3]
+                      << "] 칭호를 얻으셨습니다.";
+            if (*color) std::cout << COLOR_RESET;
+            std::cout << '\n';
+        } else std::cout << "[오류] 잘못된 GACHA_NOTICE 응답을 무시했습니다.\n";
     } else if (line.rfind("WHISPER ", 0) == 0) {
         const auto p1 = line.find(' ', 8), p2 = line.find(' ', p1 + 1), p3 = line.find(' ', p2 + 1);
         if (p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos)
@@ -108,6 +165,7 @@ void show_help() {
               << "/users                   현재 접속자 목록\n"
               << "/w [닉네임] [메시지]     귓속말\n"
               << "/time                    접속 시각과 접속 시간\n"
+              << "/gacha                   랜덤 칭호 뽑기\n"
               << "/quit                    채팅 종료\n";
 }
 
@@ -177,6 +235,8 @@ int main(int argc, char* argv[]) {
     std::string input;
     while (running) {
         if (!read_input_line(input_pending, input)) { send_line(fd, "QUIT"); break; }
+        // 탭 기반 응답 프로토콜의 필드 수가 깨지지 않도록 사용자 탭은 공백으로 바꾼다.
+        std::replace(input.begin(), input.end(), '\t', ' ');
         const std::string cleaned = trim(input);
         if (cleaned.empty()) continue;
         std::string protocol;
@@ -184,6 +244,7 @@ int main(int argc, char* argv[]) {
         else if (cleaned == "/help") { show_help(); continue; }
         else if (cleaned == "/users") protocol = "USERS";
         else if (cleaned == "/time") protocol = "TIME";
+        else if (cleaned == "/gacha") protocol = "GACHA";
         else if (cleaned.rfind("/w", 0) == 0) {
             if (cleaned.size() < 4 || cleaned[2] != ' ') {
                 std::cout << "사용법: /w [닉네임] [메시지]\n"; continue;
